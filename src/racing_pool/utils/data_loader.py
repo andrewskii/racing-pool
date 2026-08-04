@@ -263,6 +263,24 @@ def build_driver_stats(data_dir: str) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
+def build_member_driver_matrix(data_dir: str) -> pd.DataFrame:
+    """
+    Every (member, driver) combination -- including zeros -- with how many
+    times that member has picked that driver so far this season.
+    columns = [driver_name, member, count]
+    """
+    pick_long = build_pick_long(data_dir)
+    all_members = load_drivers_used(data_dir)["Name"].tolist()
+
+    counts = pick_long.groupby(["driver_name", "member"]).size().reset_index(name="count")
+
+    drivers = pick_long["driver_name"].unique()
+    full_index = pd.MultiIndex.from_product([drivers, all_members], names=["driver_name", "member"])
+    full = counts.set_index(["driver_name", "member"]).reindex(full_index, fill_value=0).reset_index()
+    return full
+
+
+@st.cache_data(show_spinner=False)
 def build_driver_member_distribution(data_dir: str) -> pd.DataFrame:
     """
     For every driver that's been picked at least once, how many pool members
@@ -272,24 +290,209 @@ def build_driver_member_distribution(data_dir: str) -> pd.DataFrame:
     since the pool rule caps a driver at 2 uses -- this just guards against
     bad data rather than being expected).
     """
-    pick_long = build_pick_long(data_dir)
-    all_members = load_drivers_used(data_dir)["Name"].tolist()
-    total_members = len(all_members)
-
-    counts = (
-        pick_long.groupby(["driver_name", "member"]).size().reset_index(name="count")
-    )
-
-    drivers = pick_long["driver_name"].unique()
-    full_index = pd.MultiIndex.from_product([drivers, all_members], names=["driver_name", "member"])
-    full = counts.set_index(["driver_name", "member"]).reindex(full_index, fill_value=0).reset_index()
+    full = build_member_driver_matrix(data_dir)
+    total_members = load_drivers_used(data_dir)["Name"].nunique()
 
     bucket_labels = {0: "0 times", 1: "1 time"}
+    full = full.copy()
     full["bucket"] = full["count"].clip(upper=2).map(bucket_labels).fillna("2 times")
 
     dist = full.groupby(["driver_name", "bucket"]).size().reset_index(name="num_members")
     dist["pct"] = dist["num_members"] / total_members * 100
     return dist
+
+
+# --------------------------------------------------------------------------
+# Race-outcome joins (finishing_status, driver_id) -- power the Members page
+# --------------------------------------------------------------------------
+
+@st.cache_data(show_spinner=False)
+def get_race_result_coverage(data_dir: str) -> tuple[int, int]:
+    """(races with a downloaded race_results.csv, total completed races)."""
+    map_df = load_map(data_dir)
+    drivers_used = load_drivers_used(data_dir)
+    all_scores = load_all_scores(data_dir)
+    race_labels = get_completed_race_labels(drivers_used, all_scores)
+    label_to_slug = dict(zip(map_df["Name"], map_df["File"]))
+
+    available = 0
+    for label in race_labels:
+        slug = label_to_slug.get(label)
+        if slug and load_race_results(data_dir, slug) is not None:
+            available += 1
+    return available, len(race_labels)
+
+
+@st.cache_data(show_spinner=False)
+def build_pick_outcomes(data_dir: str) -> pd.DataFrame:
+    """
+    build_pick_long, with driver_id and finishing_status attached from that
+    race's race_results.csv (matched on car_number). Rows for races whose
+    result file isn't available locally get NaN for both -- callers should
+    drop/ignore those rather than treat them as "unlucky" or "unknown driver".
+    columns = [..all build_pick_long columns.., driver_id, finishing_status]
+    """
+    pick_long = build_pick_long(data_dir)
+    map_df = load_map(data_dir)
+    label_to_slug = dict(zip(map_df["Name"], map_df["File"]))
+
+    frames = []
+    for race_label, grp in pick_long.groupby("race_label"):
+        slug = label_to_slug.get(race_label)
+        rr = load_race_results(data_dir, slug) if slug else None
+        grp = grp.copy()
+        if rr is not None and "car_number" in rr.columns:
+            rr2 = rr[["car_number", "driver_id", "finishing_status"]].copy()
+            rr2["car_number"] = rr2["car_number"].astype(str)
+            grp["car_number"] = grp["car_number"].astype(str)
+            grp = grp.merge(rr2, on="car_number", how="left")
+        else:
+            grp["driver_id"] = pd.NA
+            grp["finishing_status"] = pd.NA
+        frames.append(grp)
+
+    if not frames:
+        return pick_long.assign(driver_id=pd.NA, finishing_status=pd.NA)
+    return pd.concat(frames, ignore_index=True)
+
+
+@st.cache_data(show_spinner=False)
+def build_full_season_driver_results(data_dir: str) -> pd.DataFrame:
+    """
+    Real per-race results for the whole field (not just pool picks), for
+    every completed race whose race_results.csv is available locally.
+    columns = [race_label, driver_id, driver_fullname, points_earned, finishing_status]
+    """
+    map_df = load_map(data_dir)
+    drivers_used = load_drivers_used(data_dir)
+    all_scores = load_all_scores(data_dir)
+    race_labels = get_completed_race_labels(drivers_used, all_scores)
+    label_to_slug = dict(zip(map_df["Name"], map_df["File"]))
+
+    frames = []
+    for label in race_labels:
+        slug = label_to_slug.get(label)
+        rr = load_race_results(data_dir, slug) if slug else None
+        if rr is None:
+            continue
+        cols = ["driver_id", "driver_fullname", "points_earned", "finishing_status"]
+        if not all(c in rr.columns for c in cols):
+            continue
+        sub = rr[cols].copy()
+        sub["race_label"] = label
+        frames.append(sub)
+
+    if not frames:
+        return pd.DataFrame(columns=["race_label", "driver_id", "driver_fullname", "points_earned", "finishing_status"])
+    return pd.concat(frames, ignore_index=True)
+
+
+@st.cache_data(show_spinner=False)
+def build_member_luck(data_dir: str) -> pd.DataFrame:
+    """
+    Per member: how many of their picks ended in a non-"Running" finishing
+    status (wrecked, engine trouble, etc.) -- i.e. bad luck outside their
+    control. Only counts races where the result data is available.
+    columns = [member, races_with_data, unlucky_races, unlucky_pct]
+    Sorted most-unlucky first.
+    """
+    outcomes = build_pick_outcomes(data_dir)
+    known = outcomes.dropna(subset=["finishing_status"])
+    known = known[known["finishing_status"].astype(str).str.strip() != ""]
+
+    if known.empty:
+        all_members = load_drivers_used(data_dir)["Name"].tolist()
+        return pd.DataFrame(
+            {"member": all_members, "races_with_data": 0, "unlucky_races": 0, "unlucky_pct": 0.0}
+        )
+
+    known = known.copy()
+    known["is_unlucky"] = known["finishing_status"] != "Running"
+
+    summary = known.groupby("member").agg(
+        races_with_data=("is_unlucky", "count"),
+        unlucky_races=("is_unlucky", "sum"),
+    ).reset_index()
+
+    all_members = pd.DataFrame({"member": load_drivers_used(data_dir)["Name"].tolist()})
+    summary = all_members.merge(summary, on="member", how="left").fillna(0)
+    summary["races_with_data"] = summary["races_with_data"].astype(int)
+    summary["unlucky_races"] = summary["unlucky_races"].astype(int)
+    summary["unlucky_pct"] = summary.apply(
+        lambda r: round(r["unlucky_races"] / r["races_with_data"] * 100, 1) if r["races_with_data"] else 0.0,
+        axis=1,
+    )
+    return summary.sort_values(["unlucky_races", "unlucky_pct"], ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def build_member_driver_utilization(data_dir: str, member: str) -> pd.DataFrame:
+    """
+    For each driver this member has picked: the average points that driver
+    earned in the race(s) this member picked them, vs. the average points
+    that same driver earned in every *other* completed race this season
+    (real results, regardless of who picked them). A positive delta means
+    the member caught that driver on unusually good weeks.
+    columns = [driver_name, times_picked, avg_when_picked, avg_other_races,
+               other_races_count, delta]
+    Only covers races/drivers where race_results.csv data is available.
+    """
+    outcomes = build_pick_outcomes(data_dir)
+    full_hist = build_full_season_driver_results(data_dir)
+
+    mine = outcomes[(outcomes["member"] == member)].dropna(subset=["driver_id"])
+    if mine.empty or full_hist.empty:
+        return pd.DataFrame(
+            columns=["driver_name", "times_picked", "avg_when_picked", "avg_other_races", "other_races_count", "delta"]
+        )
+
+    rows = []
+    for driver_id, grp in mine.groupby("driver_id"):
+        driver_name = grp["driver_name"].iloc[0]
+        picked_races = set(grp["race_label"])
+        avg_when_picked = grp["race_points"].mean()
+
+        other = full_hist[(full_hist["driver_id"] == driver_id) & (~full_hist["race_label"].isin(picked_races))]
+        avg_other = other["points_earned"].mean() if not other.empty else None
+
+        rows.append(
+            {
+                "driver_name": driver_name,
+                "times_picked": len(grp),
+                "avg_when_picked": round(avg_when_picked, 2),
+                "avg_other_races": round(avg_other, 2) if avg_other is not None else None,
+                "other_races_count": len(other),
+                "delta": round(avg_when_picked - avg_other, 2) if avg_other is not None else None,
+            }
+        )
+
+    return pd.DataFrame(rows).sort_values("times_picked", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def build_member_recommendations(data_dir: str, member: str, top_n: int = 5) -> pd.DataFrame:
+    """
+    Drivers this member has 1+ pick remaining for (used 0 or 1 times so
+    far), ranked by how well they've performed for the pool when picked.
+    Requires a minimum sample size so one lucky single pick doesn't top the
+    list. columns = [driver_name, car_number, picks_remaining, avg_points, times_picked]
+    """
+    matrix = build_member_driver_matrix(data_dir)
+    driver_stats = build_driver_stats(data_dir)
+
+    mine = matrix[matrix["member"] == member]
+    available = mine[mine["count"] < 2][["driver_name", "count"]].rename(columns={"count": "times_used"})
+    available["picks_remaining"] = 2 - available["times_used"]
+
+    merged = available.merge(driver_stats, on="driver_name", how="left")
+
+    min_sample = max(3, int(driver_stats["times_picked"].median())) if not driver_stats.empty else 1
+    qualified = merged[merged["times_picked"] >= min_sample]
+    if qualified.empty:
+        qualified = merged.dropna(subset=["avg_points"])
+
+    top = qualified.sort_values("avg_points", ascending=False).head(top_n)
+    return top[["driver_name", "car_number", "picks_remaining", "avg_points", "times_picked"]].reset_index(drop=True)
 
 
 def data_dir_is_valid(data_dir: str) -> tuple[bool, list[str]]:
