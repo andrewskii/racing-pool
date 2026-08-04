@@ -1,4 +1,3 @@
-import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -151,7 +150,7 @@ fig.update_layout(
 )
 fig.update_xaxes(range=[0, 100])
 
-st.plotly_chart(fig, use_container_width=True)
+st.plotly_chart(fig, width="stretch")
 
 st.divider()
 
@@ -190,7 +189,7 @@ display["Car #"] = display["Car #"].astype(int)
 st.dataframe(
     display,
     hide_index=True,
-    use_container_width=True,
+    width="stretch",
     height=min(38 * (len(display) + 1), 600),
 )
 
@@ -211,4 +210,4 @@ with st.expander("🔍 See one driver's full pick history"):
     detail = detail.rename(
         columns={"member": "Member", "race_label": "Race", "race_points": "Points Earned"}
     )
-    st.dataframe(detail, hide_index=True, use_container_width=True)
+    st.dataframe(detail, hide_index=True, width="stretch")
