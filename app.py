@@ -34,7 +34,7 @@ standings = build_standings(data_dir)
 
 race_labels = get_race_labels(drivers_used)
 races_completed = len(all_scores)
-races_total = len(race_labels)
+races_total = 36
 
 st.markdown(
     "Welcome! This dashboard tracks everyone's picks and points for the "
@@ -56,15 +56,17 @@ st.divider()
 
 st.subheader("Top 5 right now")
 top5 = standings.head(5)[
-    ["rank", "member", "total_points", "season_points", "bonus_points"]
+    # ["rank", "member", "total_points", "season_points", "bonus_points"]
+    ["rank", "member", "total_points"]
 ]
+top5["Points Behind"] = top5["total_points"].iloc[0]-top5["total_points"]
 top5 = top5.rename(
     columns={
         "rank": "Rank",
         "member": "Member",
         "total_points": "Total",
-        "season_points": "Race Points",
-        "bonus_points": "All-Star Bonus",
+        # "season_points": "Race Points",
+        # "bonus_points": "All-Star Bonus",
     }
 )
 st.dataframe(top5, hide_index=True, width="stretch")
@@ -75,6 +77,6 @@ st.page_link(
     icon="🏆",
 )
 
-if races_completed < races_total:
-    next_race = race_labels[races_completed]
-    st.caption(f"Next up: **{next_race}**")
+# if races_completed < races_total:
+#     next_race = race_labels[races_completed]
+#     st.caption(f"Next up: **{next_race}**")

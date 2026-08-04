@@ -208,6 +208,90 @@ def build_progression(data_dir: str) -> pd.DataFrame:
     return long_scores
 
 
+@st.cache_data(show_spinner=False)
+def build_pick_long(data_dir: str) -> pd.DataFrame:
+    """
+    One row per (member, completed race) pick, joined with the points that
+    pick earned that week.
+    columns = [member, race_num, race_label, pick, car_number, driver_name, race_points]
+    """
+    drivers_used = load_drivers_used(data_dir)
+    all_scores = load_all_scores(data_dir)
+    race_labels = get_completed_race_labels(drivers_used, all_scores)
+    long_scores = build_long_scores(data_dir)
+
+    picks_long = drivers_used.melt(
+        id_vars="Name", value_vars=race_labels, var_name="race_label", value_name="pick"
+    ).rename(columns={"Name": "member"})
+
+    merged = picks_long.merge(long_scores, on=["member", "race_label"], how="inner")
+    parsed = merged["pick"].apply(lambda p: pd.Series(parse_pick(p), index=["car_number", "driver_name"]))
+    merged = pd.concat([merged, parsed], axis=1)
+    return merged.dropna(subset=["driver_name"])
+
+
+@st.cache_data(show_spinner=False)
+def build_driver_stats(data_dir: str) -> pd.DataFrame:
+    """
+    One row per driver that's been picked at least once:
+    driver_name, car_number (most common one seen), times_picked, unique_members,
+    total_points, avg_points, median_points, std_points, best_points, worst_points
+    """
+    pick_long = build_pick_long(data_dir)
+
+    def mode_or_first(s: pd.Series):
+        m = s.mode()
+        return m.iloc[0] if not m.empty else s.iloc[0]
+
+    stats = pick_long.groupby("driver_name").agg(
+        times_picked=("member", "count"),
+        unique_members=("member", "nunique"),
+        total_points=("race_points", "sum"),
+        avg_points=("race_points", "mean"),
+        median_points=("race_points", "median"),
+        std_points=("race_points", "std"),
+        best_points=("race_points", "max"),
+        worst_points=("race_points", "min"),
+    ).reset_index()
+
+    car_numbers = pick_long.groupby("driver_name")["car_number"].agg(mode_or_first)
+    stats = stats.merge(car_numbers.rename("car_number"), on="driver_name")
+
+    stats["avg_points"] = stats["avg_points"].round(2)
+    stats["std_points"] = stats["std_points"].fillna(0).round(2)
+    return stats.sort_values("times_picked", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(show_spinner=False)
+def build_driver_member_distribution(data_dir: str) -> pd.DataFrame:
+    """
+    For every driver that's been picked at least once, how many pool members
+    picked them 0 / 1 / 2(+) times across the completed season so far.
+    columns = [driver_name, bucket, num_members, pct]
+    'bucket' in {"0 times", "1 time", "2 times"} (3+ folds into "2 times",
+    since the pool rule caps a driver at 2 uses -- this just guards against
+    bad data rather than being expected).
+    """
+    pick_long = build_pick_long(data_dir)
+    all_members = load_drivers_used(data_dir)["Name"].tolist()
+    total_members = len(all_members)
+
+    counts = (
+        pick_long.groupby(["driver_name", "member"]).size().reset_index(name="count")
+    )
+
+    drivers = pick_long["driver_name"].unique()
+    full_index = pd.MultiIndex.from_product([drivers, all_members], names=["driver_name", "member"])
+    full = counts.set_index(["driver_name", "member"]).reindex(full_index, fill_value=0).reset_index()
+
+    bucket_labels = {0: "0 times", 1: "1 time"}
+    full["bucket"] = full["count"].clip(upper=2).map(bucket_labels).fillna("2 times")
+
+    dist = full.groupby(["driver_name", "bucket"]).size().reset_index(name="num_members")
+    dist["pct"] = dist["num_members"] / total_members * 100
+    return dist
+
+
 def data_dir_is_valid(data_dir: str) -> tuple[bool, list[str]]:
     """Check that the required core files exist; return (ok, missing_file_list)."""
     required = ["map.csv", "drivers_used.csv", "bonus.csv", "all_scores.csv"]
